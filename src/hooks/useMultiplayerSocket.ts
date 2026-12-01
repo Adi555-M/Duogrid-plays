@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CarInput, ClientMessage, PlayerSlot, RoomState, ServerMessage, TrackId } from '../types/game.ts';
+import { createP2PRoom, joinP2PRoom, type P2PRoomHandle } from '../utils/p2pRoomClient.ts';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
-type TransportMode = 'ws' | 'http';
+type TransportMode = 'ws' | 'http' | 'p2p';
 
 function getServerOrigins(): { apiBase: string; wsUrl: string } {
   const configuredApi = (import.meta.env.VITE_SERVER_URL as string | undefined)?.trim().replace(/\/+$/, '');
@@ -52,6 +53,7 @@ export function useMultiplayerSocket() {
 
   const playerIdRef = useRef<string>(getOrCreatePlayerId());
   const wsRef = useRef<WebSocket | null>(null);
+  const p2pHandleRef = useRef<P2PRoomHandle | null>(null);
   const transportModeRef = useRef<TransportMode>('ws');
   const roomStatusRef = useRef<RoomState['status'] | null>(null);
   const activeRoomCodeRef = useRef<string | null>(null);
@@ -200,8 +202,39 @@ export function useMultiplayerSocket() {
     pollTimerRef.current = window.setTimeout(tick, 120);
   }, [handleServerMessage, stopHttpPolling]);
 
+  const startP2PAction = useCallback(
+    (msg: ClientMessage) => {
+      if (msg.type === 'room:create') {
+        p2pHandleRef.current?.destroy();
+        p2pHandleRef.current = createP2PRoom(
+          msg.playerId,
+          msg.playerName,
+          handleServerMessage,
+          () => setConnectionStatus('reconnecting'),
+        );
+        return;
+      }
+      if (msg.type === 'room:join') {
+        p2pHandleRef.current?.destroy();
+        p2pHandleRef.current = joinP2PRoom(
+          msg.code,
+          msg.playerId,
+          msg.playerName,
+          handleServerMessage,
+        );
+        return;
+      }
+      p2pHandleRef.current?.send(msg);
+    },
+    [handleServerMessage],
+  );
+
   const sendMessage = useCallback(
     (msg: ClientMessage): boolean => {
+      if (transportModeRef.current === 'p2p') {
+        startP2PAction(msg);
+        return true;
+      }
       if (transportModeRef.current === 'http') {
         void sendViaHttp(msg);
         return true;
@@ -213,14 +246,14 @@ export function useMultiplayerSocket() {
       ws.send(JSON.stringify(msg));
       return true;
     },
-    [sendViaHttp],
+    [sendViaHttp, startP2PAction],
   );
 
   const probeHttpFallback = useCallback(async (): Promise<boolean> => {
     const { apiBase } = getServerOrigins();
     try {
       const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 3000);
+      const timer = window.setTimeout(() => controller.abort(), 2500);
       const res = await fetch(`${apiBase}/api/health`, { signal: controller.signal });
       window.clearTimeout(timer);
       if (!res.ok) return false;
@@ -234,6 +267,10 @@ export function useMultiplayerSocket() {
   }, []);
 
   const connect = useCallback(() => {
+    if (transportModeRef.current === 'p2p') {
+      setConnectionStatus('connected');
+      return;
+    }
     if (transportModeRef.current === 'http') {
       setConnectionStatus('connected');
       startHttpPolling();
@@ -359,15 +396,13 @@ export function useMultiplayerSocket() {
             return;
           }
 
-          // Neither WS nor /api/health is available (static-only publish without backend server)
-          setConnectionStatus('disconnected');
+          // Static host without Node backend (e.g. Vercel, Netlify, GitHub Pages): switch seamlessly to WebRTC P2P mode
+          transportModeRef.current = 'p2p';
+          setConnectionStatus('connected');
           if (pendingActionRef.current) {
+            const queued = pendingActionRef.current;
             pendingActionRef.current = null;
-            clearActionTimeout();
-            setIsJoiningOrCreating(false);
-            setError(
-              'Multiplayer server is unreachable on this host. Make sure the Node server (npm start) is running.',
-            );
+            startP2PAction(queued);
           }
         })();
         return;
@@ -387,7 +422,7 @@ export function useMultiplayerSocket() {
     ws.onerror = () => {
       // Handled by onclose
     };
-  }, [clearActionTimeout, handleServerMessage, probeHttpFallback, sendViaHttp, startHttpPolling]);
+  }, [handleServerMessage, probeHttpFallback, sendViaHttp, startHttpPolling, startP2PAction]);
 
   useEffect(() => {
     manualCloseRef.current = false;
@@ -395,6 +430,10 @@ export function useMultiplayerSocket() {
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
+        if (transportModeRef.current === 'p2p') {
+          setConnectionStatus('connected');
+          return;
+        }
         if (transportModeRef.current === 'http') {
           startHttpPolling();
           return;
@@ -413,6 +452,8 @@ export function useMultiplayerSocket() {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       clearActionTimeout();
       stopHttpPolling();
+      p2pHandleRef.current?.destroy();
+      p2pHandleRef.current = null;
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
       if (wsRef.current) {
@@ -427,17 +468,22 @@ export function useMultiplayerSocket() {
       setError(null);
       setIsJoiningOrCreating(true);
       clearActionTimeout();
+      const timeoutMs = transportModeRef.current === 'p2p' ? 14000 : 12000;
       actionTimeoutRef.current = window.setTimeout(() => {
         pendingActionRef.current = null;
+        if (transportModeRef.current === 'p2p') {
+          p2pHandleRef.current?.destroy();
+          p2pHandleRef.current = null;
+        }
         setIsJoiningOrCreating(false);
-        setError('Server took too long to respond. Please tap again.');
-      }, 8000);
+        setError('Connection took too long. Please tap again.');
+      }, timeoutMs);
 
       if (sendMessage(msg)) {
         return;
       }
 
-      // Socket is still connecting or offline: queue action and trigger connect/probe
+      // Socket is still connecting or probing: queue action and connect
       pendingActionRef.current = msg;
       if (connectionStatus === 'disconnected') {
         setConnectionStatus('connecting');
@@ -543,6 +589,8 @@ export function useMultiplayerSocket() {
         playerId: playerIdRef.current,
       });
     }
+    p2pHandleRef.current?.destroy();
+    p2pHandleRef.current = null;
     activeRoomCodeRef.current = null;
     roomStatusRef.current = null;
     pendingActionRef.current = null;
