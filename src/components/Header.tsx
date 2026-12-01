@@ -24,7 +24,9 @@ export function Header({
       ? 'Live'
       : connectionStatus === 'reconnecting'
         ? 'Reconnecting'
-        : 'Connecting';
+        : connectionStatus === 'disconnected'
+          ? 'Offline'
+          : 'Connecting';
 
   return (
     <header className="sticky top-0 z-30 bg-slate-950/95 backdrop-blur-md text-white">

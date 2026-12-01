@@ -2,6 +2,30 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CarInput, ClientMessage, PlayerSlot, RoomState, ServerMessage, TrackId } from '../types/game.ts';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
+type TransportMode = 'ws' | 'http';
+
+function getServerOrigins(): { apiBase: string; wsUrl: string } {
+  const configuredApi = (import.meta.env.VITE_SERVER_URL as string | undefined)?.trim().replace(/\/+$/, '');
+  const configuredWs = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
+
+  if (typeof window === 'undefined') {
+    return { apiBase: configuredApi || '', wsUrl: configuredWs || '' };
+  }
+
+  const apiBase = configuredApi || window.location.origin;
+  if (configuredWs) {
+    return { apiBase, wsUrl: configuredWs };
+  }
+
+  try {
+    const parsed = new URL(apiBase);
+    const wsProtocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+    return { apiBase, wsUrl: `${wsProtocol}//${parsed.host}/ws` };
+  } catch {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return { apiBase: '', wsUrl: `${protocol}//${window.location.host}/ws` };
+  }
+}
 
 function getOrCreatePlayerId(): string {
   const storageKey = 'duogrid_player_id';
@@ -28,12 +52,26 @@ export function useMultiplayerSocket() {
 
   const playerIdRef = useRef<string>(getOrCreatePlayerId());
   const wsRef = useRef<WebSocket | null>(null);
+  const transportModeRef = useRef<TransportMode>('ws');
+  const roomStatusRef = useRef<RoomState['status'] | null>(null);
   const activeRoomCodeRef = useRef<string | null>(null);
   const activePlayerNameRef = useRef<string>('Racer');
+  const pendingActionRef = useRef<ClientMessage | null>(null);
+  const actionTimeoutRef = useRef<number | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollInFlightRef = useRef<boolean>(false);
   const reconnectAttemptRef = useRef<number>(0);
+  const wsFailureCountRef = useRef<number>(0);
   const manualCloseRef = useRef<boolean>(false);
+
+  const clearActionTimeout = useCallback(() => {
+    if (actionTimeoutRef.current) {
+      window.clearTimeout(actionTimeoutRef.current);
+      actionTimeoutRef.current = null;
+    }
+  }, []);
 
   const syncUrlRoomParam = useCallback((code: string | null) => {
     try {
@@ -49,27 +87,194 @@ export function useMultiplayerSocket() {
     }
   }, []);
 
-  const sendMessage = useCallback((msg: ClientMessage): boolean => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+  const handleServerMessage = useCallback(
+    (data: ServerMessage) => {
+      if (data.type === 'pong') return;
+
+      if (data.type === 'room:joined') {
+        clearActionTimeout();
+        setIsJoiningOrCreating(false);
+        setError(null);
+        roomStatusRef.current = data.room.status;
+        setRoom(data.room);
+        setYourSlot(data.yourSlot);
+        activeRoomCodeRef.current = data.room.code;
+        syncUrlRoomParam(data.room.code);
+        return;
+      }
+
+      if (data.type === 'room:state') {
+        roomStatusRef.current = data.room.status;
+        setRoom(data.room);
+        return;
+      }
+
+      if (data.type === 'room:closed') {
+        clearActionTimeout();
+        setIsJoiningOrCreating(false);
+        roomStatusRef.current = null;
+        setRoom(null);
+        setYourSlot(null);
+        activeRoomCodeRef.current = null;
+        syncUrlRoomParam(null);
+        setError(data.reason);
+        return;
+      }
+
+      if (data.type === 'room:error') {
+        clearActionTimeout();
+        setIsJoiningOrCreating(false);
+        setError(data.message);
+      }
+    },
+    [clearActionTimeout, syncUrlRoomParam],
+  );
+
+  const sendViaHttp = useCallback(
+    async (msg: ClientMessage): Promise<boolean> => {
+      const { apiBase } = getServerOrigins();
+      try {
+        const res = await fetch(`${apiBase}/api/session/message`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(msg),
+        });
+        if (!res.ok) return false;
+        const json = (await res.json()) as { messages?: ServerMessage[] };
+        if (Array.isArray(json.messages)) {
+          for (const item of json.messages) {
+            handleServerMessage(item);
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [handleServerMessage],
+  );
+
+  const stopHttpPolling = useCallback(() => {
+    if (pollTimerRef.current) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const startHttpPolling = useCallback(() => {
+    stopHttpPolling();
+    const { apiBase } = getServerOrigins();
+
+    const tick = async () => {
+      if (manualCloseRef.current || transportModeRef.current !== 'http') return;
+      if (!pollInFlightRef.current && (activeRoomCodeRef.current || pendingActionRef.current)) {
+        pollInFlightRef.current = true;
+        try {
+          const res = await fetch(
+            `${apiBase}/api/session/poll?playerId=${encodeURIComponent(playerIdRef.current)}`,
+          );
+          if (res.ok) {
+            const json = (await res.json()) as { messages?: ServerMessage[] };
+            if (Array.isArray(json.messages)) {
+              for (const item of json.messages) {
+                handleServerMessage(item);
+              }
+            }
+            setConnectionStatus('connected');
+          }
+        } catch {
+          // Transient poll failure; keep retrying
+        } finally {
+          pollInFlightRef.current = false;
+        }
+      }
+
+      const activeRace =
+        roomStatusRef.current === 'INTRO' ||
+        roomStatusRef.current === 'COUNTDOWN' ||
+        roomStatusRef.current === 'RACING';
+      const nextDelay = activeRace ? 65 : 420;
+      pollTimerRef.current = window.setTimeout(tick, nextDelay);
+    };
+
+    pollTimerRef.current = window.setTimeout(tick, 120);
+  }, [handleServerMessage, stopHttpPolling]);
+
+  const sendMessage = useCallback(
+    (msg: ClientMessage): boolean => {
+      if (transportModeRef.current === 'http') {
+        void sendViaHttp(msg);
+        return true;
+      }
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+      ws.send(JSON.stringify(msg));
+      return true;
+    },
+    [sendViaHttp],
+  );
+
+  const probeHttpFallback = useCallback(async (): Promise<boolean> => {
+    const { apiBase } = getServerOrigins();
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 3000);
+      const res = await fetch(`${apiBase}/api/health`, { signal: controller.signal });
+      window.clearTimeout(timer);
+      if (!res.ok) return false;
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return false;
+      const data = (await res.json()) as { ok?: boolean };
+      return Boolean(data.ok);
+    } catch {
       return false;
     }
-    ws.send(JSON.stringify(msg));
-    return true;
   }, []);
 
   const connect = useCallback(() => {
-    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
+    if (transportModeRef.current === 'http') {
+      setConnectionStatus('connected');
+      startHttpPolling();
       return;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
-    const ws = new WebSocket(wsUrl);
+    if (
+      wsRef.current &&
+      (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+
+    const { wsUrl } = getServerOrigins();
+    if (!wsUrl) {
+      setConnectionStatus('disconnected');
+      return;
+    }
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      setConnectionStatus('disconnected');
+      return;
+    }
     wsRef.current = ws;
+    let openedOnce = false;
+
+    const connectGuardTimer = window.setTimeout(() => {
+      if (!openedOnce && ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
+    }, 3500);
 
     ws.onopen = () => {
+      window.clearTimeout(connectGuardTimer);
+      openedOnce = true;
+      wsFailureCountRef.current = 0;
       reconnectAttemptRef.current = 0;
+      transportModeRef.current = 'ws';
       setConnectionStatus('connected');
 
       if (pingTimerRef.current) {
@@ -91,6 +296,12 @@ export function useMultiplayerSocket() {
           } satisfies ClientMessage),
         );
       }
+
+      if (pendingActionRef.current) {
+        const queued = pendingActionRef.current;
+        pendingActionRef.current = null;
+        ws.send(JSON.stringify(queued));
+      }
     };
 
     ws.onmessage = (event) => {
@@ -100,41 +311,11 @@ export function useMultiplayerSocket() {
       } catch {
         return;
       }
-
-      if (data.type === 'pong') return;
-
-      if (data.type === 'room:joined') {
-        setIsJoiningOrCreating(false);
-        setError(null);
-        setRoom(data.room);
-        setYourSlot(data.yourSlot);
-        activeRoomCodeRef.current = data.room.code;
-        syncUrlRoomParam(data.room.code);
-        return;
-      }
-
-      if (data.type === 'room:state') {
-        setRoom(data.room);
-        return;
-      }
-
-      if (data.type === 'room:closed') {
-        setIsJoiningOrCreating(false);
-        setRoom(null);
-        setYourSlot(null);
-        activeRoomCodeRef.current = null;
-        syncUrlRoomParam(null);
-        setError(data.reason);
-        return;
-      }
-
-      if (data.type === 'room:error') {
-        setIsJoiningOrCreating(false);
-        setError(data.message);
-      }
+      handleServerMessage(data);
     };
 
     ws.onclose = () => {
+      window.clearTimeout(connectGuardTimer);
       if (pingTimerRef.current) {
         window.clearInterval(pingTimerRef.current);
         pingTimerRef.current = null;
@@ -144,6 +325,51 @@ export function useMultiplayerSocket() {
       }
       if (manualCloseRef.current) {
         setConnectionStatus('disconnected');
+        return;
+      }
+
+      if (!openedOnce) {
+        wsFailureCountRef.current += 1;
+      }
+
+      // If WebSocket failed before opening (e.g. proxy blocked /ws or static host), probe HTTP fallback
+      if (!openedOnce && wsFailureCountRef.current >= 1) {
+        void (async () => {
+          const httpOk = await probeHttpFallback();
+          if (manualCloseRef.current) return;
+
+          if (httpOk) {
+            transportModeRef.current = 'http';
+            setConnectionStatus('connected');
+            startHttpPolling();
+
+            if (activeRoomCodeRef.current) {
+              void sendViaHttp({
+                type: 'room:rejoin',
+                code: activeRoomCodeRef.current,
+                playerId: playerIdRef.current,
+                playerName: activePlayerNameRef.current,
+              });
+            }
+            if (pendingActionRef.current) {
+              const queued = pendingActionRef.current;
+              pendingActionRef.current = null;
+              void sendViaHttp(queued);
+            }
+            return;
+          }
+
+          // Neither WS nor /api/health is available (static-only publish without backend server)
+          setConnectionStatus('disconnected');
+          if (pendingActionRef.current) {
+            pendingActionRef.current = null;
+            clearActionTimeout();
+            setIsJoiningOrCreating(false);
+            setError(
+              'Multiplayer server is unreachable on this host. Make sure the Node server (npm start) is running.',
+            );
+          }
+        })();
         return;
       }
 
@@ -161,7 +387,7 @@ export function useMultiplayerSocket() {
     ws.onerror = () => {
       // Handled by onclose
     };
-  }, [syncUrlRoomParam]);
+  }, [clearActionTimeout, handleServerMessage, probeHttpFallback, sendViaHttp, startHttpPolling]);
 
   useEffect(() => {
     manualCloseRef.current = false;
@@ -169,6 +395,10 @@ export function useMultiplayerSocket() {
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
+        if (transportModeRef.current === 'http') {
+          startHttpPolling();
+          return;
+        }
         const ws = wsRef.current;
         if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
           setConnectionStatus('reconnecting');
@@ -181,6 +411,8 @@ export function useMultiplayerSocket() {
     return () => {
       manualCloseRef.current = true;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      clearActionTimeout();
+      stopHttpPolling();
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
       if (wsRef.current) {
@@ -188,25 +420,44 @@ export function useMultiplayerSocket() {
         wsRef.current = null;
       }
     };
-  }, [connect]);
+  }, [clearActionTimeout, connect, startHttpPolling, stopHttpPolling]);
+
+  const queueOrSendJoinAction = useCallback(
+    (msg: ClientMessage) => {
+      setError(null);
+      setIsJoiningOrCreating(true);
+      clearActionTimeout();
+      actionTimeoutRef.current = window.setTimeout(() => {
+        pendingActionRef.current = null;
+        setIsJoiningOrCreating(false);
+        setError('Server took too long to respond. Please tap again.');
+      }, 8000);
+
+      if (sendMessage(msg)) {
+        return;
+      }
+
+      // Socket is still connecting or offline: queue action and trigger connect/probe
+      pendingActionRef.current = msg;
+      if (connectionStatus === 'disconnected') {
+        setConnectionStatus('connecting');
+      }
+      wsFailureCountRef.current = 0;
+      connect();
+    },
+    [clearActionTimeout, connect, connectionStatus, sendMessage],
+  );
 
   const createRoom = useCallback(
     (playerName: string) => {
-      setError(null);
       activePlayerNameRef.current = playerName.trim() || 'Racer';
-      setIsJoiningOrCreating(true);
-      const sent = sendMessage({
+      queueOrSendJoinAction({
         type: 'room:create',
         playerId: playerIdRef.current,
         playerName: activePlayerNameRef.current,
       });
-      if (!sent) {
-        setIsJoiningOrCreating(false);
-        setError('Connecting to server... please try again in a moment.');
-        connect();
-      }
     },
-    [connect, sendMessage],
+    [queueOrSendJoinAction],
   );
 
   const joinRoom = useCallback(
@@ -216,22 +467,15 @@ export function useMultiplayerSocket() {
         setError('Please enter a valid 6-character room code.');
         return;
       }
-      setError(null);
       activePlayerNameRef.current = playerName.trim() || 'Racer';
-      setIsJoiningOrCreating(true);
-      const sent = sendMessage({
+      queueOrSendJoinAction({
         type: 'room:join',
         code: normalized,
         playerId: playerIdRef.current,
         playerName: activePlayerNameRef.current,
       });
-      if (!sent) {
-        setIsJoiningOrCreating(false);
-        setError('Connecting to server... please try again in a moment.');
-        connect();
-      }
     },
-    [connect, sendMessage],
+    [queueOrSendJoinAction],
   );
 
   const selectTrack = useCallback(
@@ -300,11 +544,15 @@ export function useMultiplayerSocket() {
       });
     }
     activeRoomCodeRef.current = null;
+    roomStatusRef.current = null;
+    pendingActionRef.current = null;
+    clearActionTimeout();
+    setIsJoiningOrCreating(false);
     setRoom(null);
     setYourSlot(null);
     setError(null);
     syncUrlRoomParam(null);
-  }, [room, sendMessage, syncUrlRoomParam]);
+  }, [clearActionTimeout, room, sendMessage, syncUrlRoomParam]);
 
   const clearError = useCallback(() => setError(null), []);
 
@@ -326,3 +574,4 @@ export function useMultiplayerSocket() {
     clearError,
   };
 }
+
