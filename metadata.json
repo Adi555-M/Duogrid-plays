@@ -1,0 +1,8 @@
+{
+  "name": "Remix DuoGrid — Online Tic Tac Toe",
+  "description": "Real-time online multiplayer Tic Tac Toe built for two phones to connect and play together live.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
